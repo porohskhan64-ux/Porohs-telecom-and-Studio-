@@ -6,7 +6,12 @@ def blob(raw):
     return hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
 def load(rel,sha):
     p=root/rel; raw=p.read_bytes()
-    if blob(raw)!=sha: raise ValueError("Upstream blob changed: "+rel)
+    # Windows Git may check out LF blobs as CRLF. Accept only if the
+    # normalized bytes match the exact previously audited Git blob.
+    if blob(raw)!=sha:
+        normalized=raw.replace(b'\r\n',b'\n')
+        if blob(normalized)!=sha: raise ValueError("Upstream blob changed: "+rel)
+        raw=normalized
     return p,raw.decode('utf-8')
 def replace(s,a,b):
     if s.count(a)!=1: raise ValueError("Unexpected source pattern: "+a)
