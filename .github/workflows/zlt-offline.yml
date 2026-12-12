@@ -28,6 +28,11 @@ jobs:
           git -C src/openloader rev-parse HEAD > output/openloader-commit.txt
           git -C src/uboot rev-parse HEAD > output/uboot-commit.txt
           python3 zlt-build/prepare_sources.py uboot src
+      - name: Test external NOR guard
+        run: |
+          mkdir -p output
+          cc -std=c11 -Wall -Wextra -Werror zlt-build/test_nor_guard.c -o /tmp/zlt_nor_guard_test
+          /tmp/zlt_nor_guard_test | tee output/nor-guard-test.txt
       - name: Build stage1
         working-directory: src/openloader
         run: |
@@ -38,20 +43,20 @@ jobs:
           "$objcopy" -O binary target/thumbv6m-none-eabi/release/openloader ../../output/stage1_UNTESTED.raw
           test $(wc -c < ../../output/stage1_UNTESTED.raw) -ge 440
           arm-linux-gnueabihf-readelf -h target/thumbv6m-none-eabi/release/openloader > ../../output/stage1-elf.txt
-      - name: Build stage2 probe disabled
+      - name: Build stage2 explicit read-only probe
         working-directory: src/uboot
         run: |
           make zx297520v3_defconfig
           grep -iqx 'CONFIG_TEXT_BASE=0x21DF0000' .config
           grep -iqx 'CONFIG_SYS_LOAD_ADDR=0x22000000' .config
           make -j2 CROSS_COMPILE=arm-linux-gnueabihf-
-          cp u-boot.bin ../../output/stage2_PROBE_DISABLED_UNTESTED.bin
+          cp u-boot.bin ../../output/stage2_EXTERNAL_READ_ONLY_UNTESTED.bin
           arm-linux-gnueabihf-readelf -h u-boot > ../../output/stage2-elf.txt
       - name: Check image sizes
         run: |
-          python3 zlt-build/prepare_sources.py check-image output/stage2_PROBE_DISABLED_UNTESTED.bin
+          python3 zlt-build/prepare_sources.py check-image output/stage2_EXTERNAL_READ_ONLY_UNTESTED.bin
           (cd output; sha256sum *.raw *.bin > SHA256SUMS.txt)
-          echo 'Compilation only; hardware untested. DO NOT LOAD ON DEVICE.' > output/NOT_FLASH_READY.txt
+          echo 'Compilation and host guard test only. Hardware pinout and voltage unverified. DO NOT LOAD ON DEVICE.' > output/NOT_FLASH_READY.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ZLT-ARM-NOT-FLASH-READY
