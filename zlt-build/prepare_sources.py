@@ -46,7 +46,92 @@ elif sys.argv[1]=='uboot':
         'int zx_flash_write_slice(const void *data, size_t total, failsafe_fw_t fw,': 'int zx_flash_write_slice(const void *data, size_t total, failsafe_fw_t fw, const char *custom_part, u32 offset, u32 len, int op, u32 *erase_ms, u32 *write_ms) { (void)data; (void)total; (void)fw; (void)custom_part; (void)offset; (void)len; (void)op; (void)erase_ms; (void)write_ms; return -EPERM; }',
         'int zx_flash_write_image(const void *data, size_t size, failsafe_fw_t fw, const char *custom_part)': 'int zx_flash_write_image(const void *data, size_t size, failsafe_fw_t fw, const char *custom_part) { (void)data; (void)size; (void)fw; (void)custom_part; return -EPERM; }'
     }
+    # Read-only, explicit external target mode. No auto-probe, NAND unlock,
+    # quad enable, profile spoofing, or destructive HTTP handlers.
+    replacements.update({
+        'int zx_flash_set_profile(u32 size_mb)': '''int zx_flash_set_profile(u32 size_mb)
+{
+    u8 a[3]={0}, b[3]={0};
+    g_flash.initialized=1;
+    g_flash.type=FLASH_TYPE_UNKNOWN;
+    g_flash.total_size=0;
+    g_use_quad=0;
+    if (size_mb != 2)
+        return -EPERM;
+    spifc_hwinit();
+    spifc_set_cs_mode(0); /* upstream hardware CS GPIO93, NOT verified on ZLT PCB */
+    spifc_set_clock(7);
+    nor_reset_controller();
+    if (nor_read_id(a,0,3) || nor_read_id(b,0,3) || !zlt_id_ok(a,b)) {
+        snprintf(g_flash_probe_diag,sizeof(g_flash_probe_diag),
+            "Probe rejected: %02x %02x %02x / %02x %02x %02x",a[0],a[1],a[2],b[0],b[1],b[2]);
+        return -ENODEV;
+    }
+    g_flash.type=FLASH_TYPE_NOR;
+    g_flash.manuf_id=a[0];
+    g_flash.chip_id=(a[1]<<8)|a[2];
+    g_flash.total_size=ZLT_NOR_BYTES;
+    g_flash.page_size=ZLT_NOR_PAGE;
+    g_flash.erase_size=ZLT_NOR_SECTOR;
+    g_flash.block_count=ZLT_NOR_BYTES/ZLT_NOR_SECTOR;
+    snprintf(g_flash.model,sizeof(g_flash.model),"GD25Q16 2MiB read-only");
+    snprintf(g_quad_reason,sizeof(g_quad_reason),"Single SPI; no status writes");
+    snprintf(g_flash_probe_diag,sizeof(g_flash_probe_diag),
+        "C8 40 15 twice; SPIFC VER=0x%08x; read-only",spifc_read(SFC_VER_REG));
+    return 0;
+}''',
+        'int zx_flash_read(u32 addr, void *buf, size_t len)': '''int zx_flash_read(u32 addr, void *buf, size_t len)
+{
+    u8 a[3]={0}, b[3]={0};
+    if (!buf || !zlt_range_ok(addr,len))
+        return -EINVAL;
+    if (g_flash.type != FLASH_TYPE_NOR || g_flash.total_size != ZLT_NOR_BYTES)
+        return -EPERM;
+    if (nor_read_id(a,0,3) || nor_read_id(b,0,3) || !zlt_id_ok(a,b)) {
+        g_flash.type=FLASH_TYPE_UNKNOWN;
+        g_flash.total_size=0;
+        snprintf(g_flash_probe_diag,sizeof(g_flash_probe_diag),"Target disappeared or ID changed; probe again");
+        return -ENODEV;
+    }
+    return nor_read_data(addr,buf,len);
+}''',
+        'int zx_flash_get_part_count(void)': 'int zx_flash_get_part_count(void) { return g_flash.type == FLASH_TYPE_NOR && g_flash.total_size == ZLT_NOR_BYTES ? 1 : 0; }',
+        'int zx_flash_get_partition_info(u32 idx, char *name, u32 *offset, u32 *size)': '''int zx_flash_get_partition_info(u32 idx, char *name, u32 *offset, u32 *size)
+{
+    if (idx || g_flash.type != FLASH_TYPE_NOR || g_flash.total_size != ZLT_NOR_BYTES)
+        return -ENODEV;
+    if (name) strcpy(name,"full");
+    if (offset) *offset=0;
+    if (size) *size=ZLT_NOR_BYTES;
+    return 0;
+}'''
+    })
     for sig,body in replacements.items(): s=function(s,sig,body)
+    s=replace(s,'#include "zx_flash.h"','#include "zx_flash.h"\n#include "zlt_nor_guard.h"')
+    s=replace(s,'spifc_setup(NOR_CMD_FAST_READ, addr, 3, 1, 1, 0, chunk);','spifc_setup(NOR_CMD_READ, addr, 3, 0, 1, 0, chunk);')
+    p.write_bytes(s.encode())
+    (p.parent/'zlt_nor_guard.h').write_bytes((pathlib.Path(__file__).parent/'zlt_nor_guard.h').read_bytes())
+    p,s=load('uboot/failsafe/failsafe.c','e914d5833b7c02f3d733e41cf2a555428f383d5c')
+    s=function(s,'static void set_flash_profile_handler(enum httpd_uri_handler_status status,','''static void set_flash_profile_handler(enum httpd_uri_handler_status status,
+                                     struct httpd_request *request,
+                                     struct httpd_response *response)
+{
+    int ret;
+    if (status != HTTP_CB_NEW) return;
+    ret = request->query && !strcmp(request->query,"size=2&confirm=isolated_gpio93") ?
+        zx_flash_set_profile(2) : -EPERM;
+    response->status=HTTP_RESP_STD;
+    response->info.code=ret ? 400 : 200;
+    response->info.connection_close=1;
+    response->info.content_type="text/plain";
+    response->data=ret ? "Probe refused or ID mismatch" : "Read-only GD25Q16 detected";
+    response->size=strlen(response->data);
+}''')
+    for uri,handler in [('/upload','upload_handler'),('/flash_chunk','flash_chunk_handler'),
+                        ('/flash_step','flash_step_handler'),('/set_bootargs','set_bootargs_handler'),
+                        ('/reboot','reboot_handler'),('/memtest','memtest_handler')]:
+        line='\thttpd_register_uri_handler(inst, "'+uri+'", &'+handler+', NULL);'
+        s=replace(s,line,'\t/* ZLT read-only: '+uri+' disabled */')
     p.write_bytes(s.encode())
 elif sys.argv[1]=='check-image': check_image(root)
 else: raise ValueError('unknown mode')
