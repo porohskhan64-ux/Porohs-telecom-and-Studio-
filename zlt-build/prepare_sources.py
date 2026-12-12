@@ -106,6 +106,75 @@ elif sys.argv[1]=='uboot':
     return 0;
 }'''
     })
+    # Explicit write-capable candidate; never auto-arm.
+    replacements['int zx_flash_erase(u32 addr, size_t len)']='''int zx_flash_erase(u32 addr, size_t len)
+{
+    u8 check[64];
+    u32 end, pos, j;
+    if (!zlt_write_armed || !zlt_erase_ok(addr,len)) return -EPERM;
+    if (g_flash.type != FLASH_TYPE_NOR || g_flash.total_size != ZLT_NOR_BYTES) return -ENODEV;
+    end=addr+len;
+    for (;addr<end;addr+=ZLT_NOR_SECTOR) {
+        if (zx_flash_read(addr,check,sizeof(check)) ||
+            nor_erase_sector(addr,NOR_CMD_SE_4K)) goto fail;
+        for (pos=0;pos<ZLT_NOR_SECTOR;pos+=sizeof(check)) {
+            if (nor_read_data(addr+pos,check,sizeof(check))) goto fail;
+            for (j=0;j<sizeof(check);j++) if (check[j]!=0xff) goto fail;
+        }
+        zx_flash_poll();
+        schedule();
+    }
+    return 0;
+fail:
+    zlt_write_armed=0;
+    snprintf(g_last_flash_error,sizeof(g_last_flash_error),"Erase or blank check failed");
+    return -EIO;
+}'''
+    replacements['int zx_flash_write(u32 addr, const void *buf, size_t len)']='''int zx_flash_write(u32 addr, const void *buf, size_t len)
+{
+    const u8 *src=buf;
+    u8 check[256];
+    u32 n,j;
+    if (!zlt_write_armed || !buf || !zlt_range_ok(addr,len)) return -EPERM;
+    while (len) {
+        n=ZLT_NOR_PAGE-(addr % ZLT_NOR_PAGE);
+        if (n>len) n=len;
+        if (zx_flash_read(addr,check,n)) goto fail;
+        for (j=0;j<n;j++) if ((check[j]&src[j])!=src[j]) goto fail;
+        if (nor_write_page(addr,src,n) || nor_read_data(addr,check,n) ||
+            memcmp(check,src,n)) goto fail;
+        addr+=n; src+=n; len-=n;
+        zx_flash_poll(); schedule();
+    }
+    return 0;
+fail:
+    zlt_write_armed=0;
+    snprintf(g_last_flash_error,sizeof(g_last_flash_error),"Program or page verify failed");
+    return -EIO;
+}'''
+    replacements['int zx_flash_write_slice(const void *data, size_t total, failsafe_fw_t fw,']='''int zx_flash_write_slice(const void *data, size_t total, failsafe_fw_t fw,
+        const char *custom_part, u32 offset, u32 len, int op,
+        u32 *erase_ms, u32 *write_ms)
+{
+    int ret;
+    ulong t;
+    (void)custom_part;
+    if (!zlt_write_armed || fw!=FW_TYPE_FULL || total!=ZLT_NOR_BYTES ||
+        !zlt_range_ok(offset,len)) return -EPERM;
+    if (op==ZX_FLASH_OP_ERASE) {
+        t=get_timer(0); ret=zx_flash_erase(offset,len);
+        if (erase_ms) *erase_ms=get_timer(t);
+        return ret;
+    }
+    if (op!=ZX_FLASH_OP_WRITE || !data) return -EINVAL;
+    t=get_timer(0); ret=zx_flash_write(offset,(const u8 *)data+offset,len);
+    if (write_ms) *write_ms=get_timer(t);
+    if (ret || offset+len==total) zlt_write_armed=0;
+    return ret;
+}'''
+    replacements['int zx_flash_set_profile(u32 size_mb)']=replacements['int zx_flash_set_profile(u32 size_mb)'].replace('g_flash.initialized=1;','zlt_write_armed=0;\n    g_flash.initialized=1;').replace('if (size_mb != 2)','if (size_mb != 2 && size_mb != 3)').replace('return 0;\n}', 'zlt_write_armed=(size_mb==3);\n    return 0;\n}').replace('2MiB read-only','2MiB external').replace('read-only",spifc_read','external",spifc_read')
+    replacements['int zx_flash_read(u32 addr, void *buf, size_t len)']=replacements['int zx_flash_read(u32 addr, void *buf, size_t len)'].replace('g_flash.type=FLASH_TYPE_UNKNOWN;', 'zlt_write_armed=0;\n        g_flash.type=FLASH_TYPE_UNKNOWN;')
+    s=replace(s,'static int g_use_quad = 0;', 'static int g_use_quad = 0;\nstatic int zlt_write_armed;')
     for sig,body in replacements.items(): s=function(s,sig,body)
     s=replace(s,'#include "zx_flash.h"','#include "zx_flash.h"\n#include "zlt_nor_guard.h"')
     s=replace(s,'spifc_setup(NOR_CMD_FAST_READ, addr, 3, 1, 1, 0, chunk);','spifc_setup(NOR_CMD_READ, addr, 3, 0, 1, 0, chunk);')
@@ -118,17 +187,17 @@ elif sys.argv[1]=='uboot':
 {
     int ret;
     if (status != HTTP_CB_NEW) return;
-    ret = request->query && !strcmp(request->query,"size=2&confirm=isolated_gpio93") ?
-        zx_flash_set_profile(2) : -EPERM;
+    ret=-EPERM;
+    if (request->query && !strcmp(request->query,"size=2&confirm=isolated_gpio93")) ret=zx_flash_set_profile(2);
+    if (request->query && !strcmp(request->query,"size=2&confirm=isolated_gpio93_levelshift_backup_write")) ret=zx_flash_set_profile(3);
     response->status=HTTP_RESP_STD;
     response->info.code=ret ? 400 : 200;
     response->info.connection_close=1;
     response->info.content_type="text/plain";
-    response->data=ret ? "Probe refused or ID mismatch" : "Read-only GD25Q16 detected";
+    response->data=ret ? "Probe refused or ID mismatch" : "External GD25Q16 detected; explicit mode selected";
     response->size=strlen(response->data);
 }''')
-    for uri,handler in [('/upload','upload_handler'),('/flash_chunk','flash_chunk_handler'),
-                        ('/flash_step','flash_step_handler'),('/set_bootargs','set_bootargs_handler'),
+    for uri,handler in [('/flash_chunk','flash_chunk_handler'),('/set_bootargs','set_bootargs_handler'),
                         ('/reboot','reboot_handler'),('/memtest','memtest_handler')]:
         line='\thttpd_register_uri_handler(inst, "'+uri+'", &'+handler+', NULL);'
         s=replace(s,line,'\t/* ZLT read-only: '+uri+' disabled */')
