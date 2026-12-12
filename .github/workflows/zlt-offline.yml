@@ -1,0 +1,90 @@
+name: ZLT offline candidate compilation
+on:
+  push:
+    branches: [zlt-spi-offline-build]
+    paths:
+      - 'zlt-build/**'
+      - '.github/workflows/zlt-offline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf make bc bison flex libssl-dev device-tree-compiler swig python3-dev python3-setuptools u-boot-tools
+          rustup toolchain install stable --profile minimal --component llvm-tools-preview
+          rustup target add thumbv6m-none-eabi --toolchain stable
+      - name: Fetch source and prepare
+        run: |
+          mkdir -p src output
+          git clone --depth 1 https://github.com/zx297520v3-mainline/openloader.git src/openloader
+          git clone --depth 1 https://github.com/WifiChan/7520v3-u-boot.git src/uboot
+          git -C src/openloader rev-parse HEAD > output/openloader-commit.txt
+          git -C src/uboot rev-parse HEAD > output/uboot-commit.txt
+          python3 zlt-build/prepare_sources.py uboot src
+      - name: Build stage1
+        working-directory: src/openloader
+        run: |
+          cargo +stable build --release --locked
+          sysroot=$(rustc +stable --print sysroot)
+          objcopy=$(find "$sysroot/lib/rustlib" -type f -name llvm-objcopy -print -quit)
+          test -n "$objcopy"
+          "$objcopy" -O binary target/thumbv6m-none-eabi/release/openloader ../../output/stage1_UNTESTED.raw
+          test $(wc -c < ../../output/stage1_UNTESTED.raw) -ge 440
+          arm-linux-gnueabihf-readelf -h target/thumbv6m-none-eabi/release/openloader > ../../output/stage1-elf.txt
+      - name: Build stage2 probe disabled
+        working-directory: src/uboot
+        run: |
+          make zx297520v3_defconfig
+          grep -iqx 'CONFIG_TEXT_BASE=0x21DF0000' .config
+          grep -iqx 'CONFIG_SYS_LOAD_ADDR=0x22000000' .config
+          make -j2 CROSS_COMPILE=arm-linux-gnueabihf-
+          cp u-boot.bin ../../output/stage2_PROBE_DISABLED_UNTESTED.bin
+          arm-linux-gnueabihf-readelf -h u-boot > ../../output/stage2-elf.txt
+      - name: Check image sizes
+        run: |
+          python3 zlt-build/prepare_sources.py check-image output/stage2_PROBE_DISABLED_UNTESTED.bin
+          (cd output; sha256sum *.raw *.bin > SHA256SUMS.txt)
+          echo 'Compilation only; hardware untested. DO NOT LOAD ON DEVICE.' > output/NOT_FLASH_READY.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZLT-ARM-NOT-FLASH-READY
+          path: output/
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and prepare loader
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src | Out-Null
+          git clone --depth 1 https://github.com/zx297520v3-mainline/zx297520v3-loader.git src/loader
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python zlt-build/prepare_sources.py loader src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and test help
+        shell: pwsh
+        working-directory: src/loader
+        run: |
+          cargo +stable build --release --locked --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force ../../output | Out-Null
+          Copy-Item target/release/loader.exe,target/release/mkheader.exe,target/release/rmheader.exe ../../output/
+          & ../../output/loader.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD | Set-Content ../../output/loader-commit.txt
+          Get-FileHash ../../output/*.exe -Algorithm SHA256 | Format-List | Out-File ../../output/SHA256SUMS.txt
+          'Compilation/help test only. DO NOT LOAD ON DEVICE.' | Set-Content ../../output/NOT_FLASH_READY.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZLT-Windows-NOT-FLASH-READY
+          path: output/
+          if-no-files-found: error
